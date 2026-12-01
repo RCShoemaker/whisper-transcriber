@@ -1,0 +1,17 @@
+# build output and things the app installs or creates at run time
+dist/
+runtime/
+WhisperTranscriber.exe
+Release/
+Release.bak-*/
+.whisper_stage_*/
+models/
+WhisperTranscriber.settings.json
+
+# personal / working files
+To Transcribe/
+Past Examples.txt
+
+# python
+__pycache__/
+*.pyc
