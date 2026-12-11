@@ -1739,3 +1739,207 @@ function Invoke-CallScreenAnalysis {
 }
 
 #endregion Phase 4
+
+#region Ticket workflow helpers
+
+function Find-CallScreenRecording {
+    <#
+    .SYNOPSIS
+        Finds the screen recordings that overlap a call.
+    .DESCRIPTION
+        Only files whose LastWriteTime (recording end) falls between the call start and -MaxRecordingHours after
+        the call end are opened, so old OneDrive cloud-only captures are not downloaded. For those, the recording
+        window (LastWriteTime minus duration, see Get-RecordingTimeWindow) is compared with the call window.
+        Recordings whose name contains -ComputerName rank first, then by overlap.
+    .PARAMETER CallWindow
+        Output of Get-RecordingTimeWindow -TicketCreatedAt ... (Kind = Call).
+    .PARAMETER Folder
+        Capture folder; default <OneDrive for Business>\Documents\ScreenConnect\Captures.
+    .PARAMETER ComputerName
+        The contact's computer name(s), matched against the file name (ScreenConnect_<session>_<date>_<n>.avi).
+    .PARAMETER MaxRecordingHours
+        Longest recording expected; bounds how long after the call a recording may end.
+    .PARAMETER Extension
+        Video file types to consider.
+    .EXAMPLE
+        $call = Get-RecordingTimeWindow -TicketCreatedAt '2026-12-11 18:18:38' -AudioPath $wav
+        Find-CallScreenRecording -CallWindow $call -ComputerName 'PC-01'
+    .OUTPUTS
+        PSCustomObject per overlapping recording: Path, Start, End, Duration, OverlapSeconds, OffsetSeconds,
+        NameMatch; best first. Nothing when no recording overlaps.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$CallWindow,
+        [string]$Folder = '',
+        [string[]]$ComputerName = @(),
+        [double]$MaxRecordingHours = 8,
+        [string[]]$Extension = @('.avi', '.mp4', '.mkv')
+    )
+    if (-not $Folder) {
+        $root = if ($env:OneDriveCommercial) { Join-Path $env:OneDriveCommercial 'Documents' } else { [Environment]::GetFolderPath('MyDocuments') }
+        $Folder = Join-Path $root 'ScreenConnect\Captures'
+    }
+    if (-not (Test-Path -LiteralPath $Folder)) { throw "Capture folder not found: $Folder" }
+    $from = $CallWindow.Start.UtcDateTime
+    $to = $CallWindow.End.UtcDateTime.AddHours($MaxRecordingHours)
+    $names = @($ComputerName | Where-Object { $_ } | ForEach-Object { $_.Trim() })
+    $files = @(Get-ChildItem -LiteralPath $Folder -File | Where-Object {
+            $Extension -contains $_.Extension.ToLowerInvariant() -and $_.LastWriteTimeUtc -ge $from -and $_.LastWriteTimeUtc -le $to
+        })
+    Write-Verbose "$($files.Count) capture(s) end between the call start and $MaxRecordingHours h after the call"
+    $hits = foreach ($f in $files) {
+        try {
+            $w = Get-RecordingTimeWindow -Path $f.FullName
+        } catch {
+            Write-Verbose "Skipping $($f.Name): $($_.Exception.Message)"
+            continue
+        }
+        $start = if ($w.Start -gt $CallWindow.Start) { $w.Start } else { $CallWindow.Start }
+        $end = if ($w.End -lt $CallWindow.End) { $w.End } else { $CallWindow.End }
+        $overlap = ($end - $start).TotalSeconds
+        if ($overlap -le 0) { continue }
+        $match = [bool](@($names | Where-Object { $f.Name -like "*$_*" }).Count)
+        [pscustomobject]@{
+            Path           = $f.FullName
+            Start          = $w.Start
+            End            = $w.End
+            Duration       = $w.Duration
+            OverlapSeconds = [math]::Round($overlap, 1)
+            OffsetSeconds  = [math]::Round(($w.Start - $CallWindow.Start).TotalSeconds, 1)
+            NameMatch      = $match
+        }
+    }
+    @($hits | Sort-Object -Property @{ Expression = 'NameMatch'; Descending = $true }, @{ Expression = 'OverlapSeconds'; Descending = $true })
+}
+
+function Invoke-TimedCallTranscription {
+    <#
+    .SYNOPSIS
+        Downloads a 3CX recording and transcribes it with a start time on every line, for Merge-CallTimeline.
+    .DESCRIPTION
+        Same download, channel and naming rules as Invoke-CallTranscription (left channel = caller), but runs
+        transcribe_cli.py with --timestamps start, so lines read '[hh:mm:ss]  Name: text'. Invoke-CallTranscription
+        itself is left unchanged; its helpers Save-CallRecording and Get-TranscriberPython are reused.
+    .PARAMETER RecordingUrl
+        3CX recording link.
+    .PARAMETER AudioPath
+        An already downloaded recording instead of -RecordingUrl.
+    .PARAMETER ContactName
+        Contact's name for their channel.
+    .PARAMETER Direction
+        Inbound (contact called) or Outbound.
+    .PARAMETER TechName
+        Name for the tech's channel.
+    .PARAMETER TicketNumber
+        Used in the file names.
+    .PARAMETER Hint
+        Names and jargon for the transcriber.
+    .PARAMETER SwapChannels
+        Override for an unusual recording whose channels are reversed.
+    .PARAMETER TranscriberPath
+        Whisper Transcriber folder.
+    .EXAMPLE
+        Invoke-TimedCallTranscription -RecordingUrl $url -ContactName 'Pat Lee' -Direction Inbound -TicketNumber 22117 -Hint 'Example Co'
+    .OUTPUTS
+        PSCustomObject with AudioPath, TranscriptPath, AudioSeconds, Seconds and Transcript.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'Url')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Url')][string]$RecordingUrl,
+        [Parameter(Mandatory, ParameterSetName = 'File')][string]$AudioPath,
+        [Parameter(Mandatory)][string]$ContactName,
+        [ValidateSet('Inbound', 'Outbound')][string]$Direction = 'Inbound',
+        [string]$TechName = 'Ryan',
+        [string]$TicketNumber = '',
+        [string]$Hint = '',
+        [switch]$SwapChannels,
+        [string]$TranscriberPath = 'C:\Ai\Whisper Transcriber'
+    )
+    if (-not (Get-Command Get-TranscriberPython -ErrorAction SilentlyContinue)) {
+        . (Join-Path $TranscriberPath 'tools\Invoke-CallTranscription.ps1')
+    }
+    $cli = Join-Path $TranscriberPath 'transcribe_cli.py'
+    if (-not (Test-Path -LiteralPath $cli)) { throw "transcribe_cli.py not found in $TranscriberPath" }
+    $folder = Join-Path $TranscriberPath 'To Transcribe\3CX Calls'
+    $stem = if ($TicketNumber) { "Ticket$($TicketNumber)_$(Get-Date -Format 'yyyyMMdd-HHmmss')" } else { "Call_$(Get-Date -Format 'yyyyMMdd-HHmmss')" }
+    if ($PSCmdlet.ParameterSetName -eq 'Url') {
+        $AudioPath = Join-Path $folder "$stem.wav"
+        Save-CallRecording -RecordingUrl $RecordingUrl -Destination $AudioPath | Out-Null
+    } else {
+        $AudioPath = (Resolve-Path -LiteralPath $AudioPath).Path
+        $folder = Split-Path $AudioPath -Parent
+        $stem = [IO.Path]::GetFileNameWithoutExtension($AudioPath)
+    }
+    $txt = Join-Path $folder "$stem.timed.txt"
+
+    $callerLeft = ($Direction -eq 'Inbound')
+    if ($SwapChannels) { $callerLeft = -not $callerLeft }
+    if ($callerLeft) { $left = $ContactName; $right = $TechName } else { $left = $TechName; $right = $ContactName }
+    Write-Verbose "Channels: left=$left right=$right"
+
+    $py = @(Get-TranscriberPython -TranscriberPath $TranscriberPath)
+    $pyArgs = @()
+    if ($py.Count -gt 1) { $pyArgs += $py[1..($py.Count - 1)] }
+    $pyArgs += @($cli, '--file', $AudioPath, '--left', $left, '--right', $right, '--out', $txt, '--timestamps', 'start')
+    if ($Hint) { $pyArgs += @('--hint', $Hint) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-NativeTool -FilePath $py[0] -ArgumentList $pyArgs | Out-Null
+    if (-not (Test-Path -LiteralPath $txt)) { throw "Transcription produced no file: $txt" }
+    [pscustomobject]@{
+        AudioPath      = $AudioPath
+        TranscriptPath = $txt
+        AudioSeconds   = Get-MediaDuration -Path $AudioPath
+        Seconds        = [int]$sw.Elapsed.TotalSeconds
+        Transcript     = (Get-Content -LiteralPath $txt -Raw -Encoding UTF8)
+    }
+}
+
+function Copy-TicketScreenshot {
+    <#
+    .SYNOPSIS
+        Copies chosen key frames into a ticket folder with readable names, ready to drag into the ticket.
+    .DESCRIPTION
+        Only frames listed in key-frames.json keyFrames can be copied. A frame from reviewBeforeAttach (a pixelated
+        copy of a sensitive frame) is copied only with -IncludeReviewed, after a person has looked at it. Sensitive
+        frames that were not redacted are never in either list, so they cannot be copied.
+    .PARAMETER KeyFramesPath
+        key-frames.json from Merge-CallTimeline.
+    .PARAMETER Id
+        Frame ids to copy, in the order they should appear.
+    .PARAMETER Destination
+        Folder; default <job folder>\ticket (emptied first).
+    .PARAMETER IncludeReviewed
+        Allow ids from reviewBeforeAttach (their pixelated copy).
+    .EXAMPLE
+        Copy-TicketScreenshot -KeyFramesPath $r.KeyFramesPath -Id s1_00028, s1_00038
+    .OUTPUTS
+        PSCustomObject per copied file: Id, Path, CallTime, Title.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$KeyFramesPath,
+        [Parameter(Mandatory)][string[]]$Id,
+        [string]$Destination = '',
+        [switch]$IncludeReviewed
+    )
+    $kf = Get-Content -LiteralPath $KeyFramesPath -Raw | ConvertFrom-Json
+    if (-not $Destination) { $Destination = Join-Path (Split-Path (Resolve-Path -LiteralPath $KeyFramesPath).Path -Parent) 'ticket' }
+    if (Test-Path -LiteralPath $Destination) { Get-ChildItem -LiteralPath $Destination -File | Remove-Item -Force } else { New-Item -ItemType Directory -Path $Destination -Force | Out-Null }
+    $n = 0
+    foreach ($i in $Id) {
+        $f = @($kf.keyFrames | Where-Object id -eq $i)[0]
+        if (-not $f -and $IncludeReviewed) { $f = @($kf.reviewBeforeAttach | Where-Object id -eq $i)[0] }
+        if (-not $f) { throw "Frame $i is not an attachable key frame$(if (-not $IncludeReviewed) { ' (use -IncludeReviewed for a checked pixelated copy)' })" }
+        $n++
+        $title = if ($f.window_title) { $f.window_title } else { $f.app }
+        $safe = (($title -replace '[^A-Za-z0-9 ._-]', '') -replace '\s+', ' ').Trim()
+        if ($safe.Length -gt 50) { $safe = $safe.Substring(0, 50).Trim() }
+        $name = '{0:00}_{1}_{2}.png' -f $n, ($f.callTime -replace ':', '-'), $safe
+        $dest = Join-Path $Destination $name
+        Copy-Item -LiteralPath $f.file -Destination $dest
+        [pscustomobject]@{ Id = $i; Path = $dest; CallTime = $f.callTime; Title = $title }
+    }
+}
+
+#endregion Ticket workflow helpers

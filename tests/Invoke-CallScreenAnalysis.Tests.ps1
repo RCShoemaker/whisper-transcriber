@@ -414,3 +414,69 @@ Describe 'Select-KeyFrame' {
         Assert-Equal 'q2,ev3' ((@(Select-KeyFrame -Entries $e -MaxKeyFrames 2) | ForEach-Object id) -join ',') 'capped, error first'
     }
 }
+
+Describe 'Find-CallScreenRecording' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\tools\Invoke-CallScreenAnalysis.ps1')
+        $script:cap = Join-Path $TestDrive 'Captures'
+        New-Item -ItemType Directory -Path $script:cap -Force | Out-Null
+        $src = Join-Path $TestDrive 'src.avi'
+        & ffmpeg -v error -y -f lavfi -i 'color=c=gray:s=320x180:r=4:d=60' -c:v msvideo1 $src 2>$null
+        # call 10:00:00-10:05:00; screen A 09:59:30-10:00:30 (other PC), B 10:03:00-10:04:00 (contact PC), C ended 09:50
+        $mk = { param($name, $end) $p = Join-Path $script:cap $name; Copy-Item $src $p; (Get-Item $p).LastWriteTime = [datetime]$end; $p }
+        & $mk 'ScreenConnect_OTHER-PC_2026-12-11_1.avi' '2026-12-11T10:00:30' | Out-Null
+        & $mk 'ScreenConnect_PC-01_2026-12-11_1.avi' '2026-12-11T10:04:00' | Out-Null
+        & $mk 'ScreenConnect_PC-01_2026-12-11_0.avi' '2026-12-11T09:50:00' | Out-Null
+        $off = [DateTimeOffset]::new([datetime]'2026-12-11T10:00:00').Offset
+        $script:call = [pscustomobject]@{ Kind = 'Call'; Start = [DateTimeOffset]::new([datetime]'2026-12-11T10:00:00', $off); End = [DateTimeOffset]::new([datetime]'2026-12-11T10:05:00', $off); Duration = 300 }
+    }
+
+    It 'returns only overlapping recordings, the contact computer first' {
+        $r = @(Find-CallScreenRecording -CallWindow $script:call -Folder $script:cap -ComputerName 'PC-01')
+        Assert-Equal 2 $r.Count 'overlapping recordings'
+        Assert-True ($r[0].Path -like '*PC-01_2026-12-11_1.avi') 'contact PC first'
+        Assert-Near 60 $r[0].OverlapSeconds 0.6 'overlap'
+        Assert-Near 180 $r[0].OffsetSeconds 0.6 'screen starts 3 min into the call'
+        Assert-Near 30 $r[1].OverlapSeconds 0.6 'other PC overlap'
+    }
+
+    It 'returns nothing when no recording overlaps the call' {
+        $late = [pscustomobject]@{ Kind = 'Call'; Start = $script:call.Start.AddHours(-3); End = $script:call.Start.AddHours(-2.9); Duration = 360 }
+        Assert-Equal 0 @(Find-CallScreenRecording -CallWindow $late -Folder $script:cap -MaxRecordingHours 1).Count 'no hits'
+    }
+}
+
+Describe 'Copy-TicketScreenshot' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '..\tools\Invoke-CallScreenAnalysis.ps1')
+        $job = Join-Path $TestDrive 'job'
+        New-Item -ItemType Directory -Path (Join-Path $job 'frames'), (Join-Path $job 'redacted') -Force | Out-Null
+        foreach ($f in 'frames\s1_00001.png', 'frames\s1_00002.png', 'redacted\s1_00003.png') { Set-Content -LiteralPath (Join-Path $job $f) -Value 'png' }
+        $kf = [ordered]@{
+            keyFrames          = @(
+                [ordered]@{ id = 's1_00001'; callTime = '01:05'; app = 'ProLaw'; window_title = 'Events: Query?'; file = (Join-Path $job 'frames\s1_00001.png') },
+                [ordered]@{ id = 's1_00002'; callTime = '02:38'; app = 'ProLaw'; window_title = ''; file = (Join-Path $job 'frames\s1_00002.png') }
+            )
+            reviewBeforeAttach = @([ordered]@{ id = 's1_00003'; callTime = '03:00'; app = 'Outlook'; window_title = 'Inbox'; file = (Join-Path $job 'redacted\s1_00003.png') })
+        }
+        $script:kfPath = Join-Path $job 'key-frames.json'
+        $kf | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $script:kfPath
+    }
+
+    It 'copies key frames in the given order with readable names' {
+        $r = @(Copy-TicketScreenshot -KeyFramesPath $script:kfPath -Id s1_00002, s1_00001)
+        Assert-Equal '01_02-38_ProLaw.png' (Split-Path $r[0].Path -Leaf) 'first name'
+        Assert-Equal '02_01-05_Events Query.png' (Split-Path $r[1].Path -Leaf) 'second name'
+    }
+
+    It 'refuses a review frame unless -IncludeReviewed, and any frame not in the lists' {
+        $threw = $false
+        try { Copy-TicketScreenshot -KeyFramesPath $script:kfPath -Id s1_00003 } catch { $threw = $true }
+        Assert-True $threw 'review frame refused'
+        $r = @(Copy-TicketScreenshot -KeyFramesPath $script:kfPath -Id s1_00003 -IncludeReviewed)
+        Assert-Equal 1 $r.Count 'review frame copied when allowed'
+        $threw = $false
+        try { Copy-TicketScreenshot -KeyFramesPath $script:kfPath -Id s1_00099 -IncludeReviewed } catch { $threw = $true }
+        Assert-True $threw 'unknown frame refused'
+    }
+}
