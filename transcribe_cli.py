@@ -8,8 +8,9 @@ Usage:
     python transcribe_cli.py --file call.wav --left "Pat Lee" --right "Ryan" [--hint "Example Law"]
                              [--out transcript.txt] [--timestamps none|start] [--model ggml-large-v3-turbo.bin]
 
-Left = first channel (speaker 0), right = second channel (speaker 1). On 3CX recordings of inbound calls the
-caller is on the left; check outbound calls once and swap if needed.
+Left = first channel (speaker 0), right = second channel (speaker 1). On 3CX recordings the left channel is
+always the caller: inbound calls put the contact on the left, outbound calls put the tech on the left.
+tools/Invoke-CallTranscription.ps1 applies this from -Direction.
 
 Prints the transcript path as the last line of stdout. Progress goes to stderr. Exit code 0 = success.
 """
@@ -23,9 +24,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_FILE = os.path.join(HERE, "WhisperTranscriber.pyw")
+
+HINT_LIMIT = 600  # characters; about 200 tokens, inside the GUI's 224-token hint context (hint_context_tokens)
 
 DEFAULTS = dict(model="ggml-large-v3-turbo.bin", lang="en", translate=False, prompt="", mc0=True, sns=True,
                 vad=True, vad_model="", vad_thold=0.5, gate=False, threads=4, beam=5, best=5, nogpu=False,
@@ -45,6 +49,24 @@ def load_app():
     return mod
 
 
+def compose_hint(saved, call, limit=HINT_LIMIT):
+    """Join the saved Names hint and this call's --hint. When too long, the saved part is trimmed (at a comma, else a space)
+    so the call-specific names always survive. Returns (hint, trimmed)."""
+    saved, call = (saved or "").strip(), (call or "").strip()[:limit]
+    hint = ", ".join(x for x in (saved, call) if x)
+    if len(hint) <= limit:
+        return hint, False
+    room = limit - len(call) - 2
+    kept = saved[:room] if room > 0 else ""
+    if kept and len(kept) < len(saved):
+        cut = kept.rfind(",")  # end on a whole name; a space only when the list has no commas
+        if cut <= 0:
+            cut = kept.rfind(" ")
+        kept = kept[:cut] if cut > 0 else ""
+    kept = kept.strip(" ,")
+    return ", ".join(x for x in (kept, call) if x), True
+
+
 def load_options(wt, args):
     o = dict(DEFAULTS)
     if os.path.exists(wt.SETTINGS_FILE):
@@ -62,8 +84,9 @@ def load_options(wt, args):
     if o["vad"] and o["vad_model"] not in vad_models:
         o["vad_model"] = vad_models[0] if vad_models else ""
         o["vad"] = bool(vad_models)
-    hint = ", ".join(x.strip() for x in (o["prompt"], args.hint or "") if x and x.strip())
-    o["prompt"] = hint[:200]
+    o["prompt"], trimmed = compose_hint(o["prompt"], args.hint)
+    if trimmed:
+        log(f"Names hint longer than {HINT_LIMIT} characters; trimmed the saved part to keep this call's hint.")
     return o
 
 
@@ -90,6 +113,15 @@ def merge_turns(segs, gap=2.0):
     return turns
 
 
+def wav_channels(path):
+    """Channel count of a wav, or None when Python's wave module cannot read it (e.g. float or 24-bit extensible)."""
+    try:
+        with wave.open(path, "rb") as w:
+            return w.getnchannels()
+    except (wave.Error, EOFError):
+        return None
+
+
 def transcribe(wt, o, audio, left, right, ts_mode):
     tmp = tempfile.mkdtemp(prefix="whisper_cli_")
     try:
@@ -106,6 +138,17 @@ def transcribe(wt, o, audio, left, right, ts_mode):
         names = {"0": left, "1": right}
         d0, d1 = os.path.join(tmp, "ch0.wav"), os.path.join(tmp, "ch1.wav")
         split = src.lower().endswith(".wav") and wt.split_stereo_wav(src, d0, d1, gate=o["gate"], stats={})
+        if not split and src.lower().endswith(".wav") and wav_channels(src) != 1:
+            # Stereo wav in another sample format (24-bit, float, mu-law): convert to 16-bit PCM and try again.
+            ff = wt.find_ffmpeg()
+            if ff:
+                pcm = os.path.join(tmp, "pcm16.wav")
+                r = subprocess.run([ff, "-y", "-i", src, "-c:a", "pcm_s16le", pcm], capture_output=True,
+                                   creationflags=wt.NO_WINDOW)
+                if r.returncode == 0:
+                    split = wt.split_stereo_wav(pcm, d0, d1, gate=o["gate"], stats={})
+                    if split:
+                        src = pcm
         if split:
             segs = []
             for ch, path in enumerate((d0, d1)):
@@ -116,7 +159,7 @@ def transcribe(wt, o, audio, left, right, ts_mode):
             turns = merge_turns(segs)
             lines = [(s, e, wt.labeled(t, ch, names)) for s, e, t, ch in turns]
         else:
-            log("Not a stereo recording - transcribing as one track without speaker labels.")
+            log("Not a stereo recording (or not readable as one) - transcribing as one track without speaker labels.")
             base = os.path.join(tmp, "mono")
             args = wt.App.build_args(None, o, src, base, di=False, outputs=False)
             lines = run_whisper(wt, args, "mono track")
@@ -135,6 +178,8 @@ def main():
     p.add_argument("--timestamps", choices=["none", "start"], default="none")
     p.add_argument("--model", default="", help="Override the model saved in the GUI settings")
     args = p.parse_args()
+    # The transcript path goes to stdout; keep non-ASCII paths from failing on a redirected ANSI stdout.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
     audio = os.path.abspath(args.file)
     if not os.path.exists(audio):

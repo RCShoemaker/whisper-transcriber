@@ -9,7 +9,7 @@ function Get-TranscriberPython {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$TranscriberPath)
     $portable = Join-Path $TranscriberPath 'runtime\python.exe'
-    if (Test-Path $portable) {
+    if (Test-Path -LiteralPath $portable) {
         Write-Verbose "Using portable runtime: $portable"
         return @($portable)
     }
@@ -35,7 +35,7 @@ function Save-CallRecording {
         [Parameter(Mandatory)][string]$Destination
     )
     $dir = Split-Path $Destination -Parent
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $oldPref = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     try {
@@ -54,7 +54,7 @@ function Save-CallRecording {
     if ([System.Text.Encoding]::ASCII.GetString($head) -ne 'RIFF') {
         throw "The recording link did not return a WAV file (got a web page or error). Saved response: $Destination"
     }
-    Get-Item $Destination
+    Get-Item -LiteralPath $Destination
 }
 
 function Invoke-CallTranscription {
@@ -85,7 +85,7 @@ function Invoke-CallTranscription {
     )
     if (-not $DownloadFolder) { $DownloadFolder = Join-Path $TranscriberPath 'To Transcribe\3CX Calls' }
     $cli = Join-Path $TranscriberPath 'transcribe_cli.py'
-    if (-not (Test-Path $cli)) { throw "transcribe_cli.py not found in $TranscriberPath" }
+    if (-not (Test-Path -LiteralPath $cli)) { throw "transcribe_cli.py not found in $TranscriberPath" }
 
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $stem = if ($TicketNumber) { "Ticket$($TicketNumber)_$stamp" } else { "Call_$stamp" }
@@ -116,18 +116,18 @@ function Invoke-CallTranscription {
         $ErrorActionPreference = $oldEap
     }
     $sw.Stop()
-    if (Test-Path $errLog) { Get-Content $errLog | ForEach-Object { Write-Verbose $_ } }
-    if ($code -ne 0 -or -not (Test-Path $txt)) {
-        $detail = if (Test-Path $errLog) { (Get-Content $errLog -Raw) } else { '' }
+    if (Test-Path -LiteralPath $errLog) { Get-Content -LiteralPath $errLog | ForEach-Object { Write-Verbose $_ } }
+    if ($code -ne 0 -or -not (Test-Path -LiteralPath $txt)) {
+        $detail = if (Test-Path -LiteralPath $errLog) { (Get-Content -LiteralPath $errLog -Raw) } else { '' }
         throw "Transcription failed (exit $code). $detail"
     }
-    Remove-Item $errLog -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $errLog -ErrorAction SilentlyContinue
     Write-Verbose "Transcriber output: $stdout"
 
     [pscustomobject]@{
         AudioPath      = $wav
         TranscriptPath = $txt
         Seconds        = [int]$sw.Elapsed.TotalSeconds
-        Transcript     = (Get-Content $txt -Raw -Encoding UTF8)
+        Transcript     = (Get-Content -LiteralPath $txt -Raw -Encoding UTF8)
     }
 }
