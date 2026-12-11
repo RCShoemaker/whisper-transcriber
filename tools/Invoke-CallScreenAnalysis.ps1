@@ -325,7 +325,10 @@ function Get-RecordingTimeWindow {
         } else {
             throw 'A call window needs -AnsweredAt, or -TicketCreatedAt with -AudioDuration or -AudioPath.'
         }
-        if ($AudioDuration -le 0) { $AudioDuration = ($created - $start).TotalSeconds }
+        if ($AudioDuration -le 0) {
+            if (-not $created) { throw 'A call window from -AnsweredAt needs its length: -AudioDuration, -AudioPath or -TicketCreatedAt.' }
+            $AudioDuration = ($created - $start).TotalSeconds
+        }
         $start = [TimeZoneInfo]::ConvertTime($start, $local)
         return [pscustomobject]@{ Kind = 'Call'; Start = $start; End = $start.AddTicks([long][math]::Round($AudioDuration * 1e7)); Duration = $AudioDuration; Method = $method; TagStart = $null }
     }
@@ -500,6 +503,8 @@ function Get-ScreenFrames {
         if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }  # a re-run replaces the frame set
         New-Item -ItemType Directory -Path $d -Force | Out-Null
     }
+    $oldRedacted = Join-Path $OutputFolder 'redacted'
+    if (Test-Path -LiteralPath $oldRedacted) { Remove-Item -LiteralPath $oldRedacted -Recurse -Force }  # pixelated copies of the previous frame set
 
     $info = Get-VideoInfo -Path $item.FullName
     $window = Get-RecordingTimeWindow -Path $item.FullName -StartTime $StartTime -Duration $info.Duration
@@ -1271,8 +1276,9 @@ function Format-ScreenTimelineEntry {
     .SYNOPSIS
         Turns one screen-log entry into the text of a timeline line (without the time).
     .DESCRIPTION
-        '[SCREEN n] app - window title: what changed | "visible text" [KEY id]'. For a sensitive frame the visible
-        text is left out (unless -IncludeSensitiveText) and the line says why the frame must not be attached.
+        '[SCREEN n] app - window title: what changed | "visible text" [KEY id]'. For a sensitive frame only the app
+        name is kept (unless -IncludeSensitiveText): the window title, the description and the model's reason can
+        carry the same personal or client data as the visible text. The line says the frame must not be attached.
     .PARAMETER Entry
         A screen-log.json entry.
     .PARAMETER IsKey
@@ -1280,7 +1286,7 @@ function Format-ScreenTimelineEntry {
     .PARAMETER MaxTextLength
         Longest visible text kept on the line.
     .PARAMETER IncludeSensitiveText
-        Keep the visible text of sensitive frames.
+        Keep the title, description, visible text and reason of sensitive frames.
     .EXAMPLE
         Format-ScreenTimelineEntry -Entry $log.entries[0] -IsKey
     #>
@@ -1293,12 +1299,17 @@ function Format-ScreenTimelineEntry {
     )
     $tag = "[SCREEN $($Entry.screen)]"
     if ($Entry.status -eq 'failed') { return "$tag (caption failed for frame $($Entry.id))" }
+    $sens = [bool]$Entry.sensitive.flag
+    if ($sens -and -not $IncludeSensitiveText) {
+        $app = if ($Entry.app) { "$($Entry.app) " } else { '' }
+        $what = if ($IsKey) { "KEY $($Entry.id) uses the pixelated copy" } else { 'do not attach' }
+        return "$tag $($app)(sensitive content, details withheld) [SENSITIVE; $what]"
+    }
     $name = (@($Entry.app, $Entry.window_title) | Where-Object { $_ } | Select-Object -Unique) -join ' - '
     $line = "$tag $name"
     if ($Entry.what_changed) { $line += ": $($Entry.what_changed.TrimEnd('.'))" }
-    $sens = [bool]$Entry.sensitive.flag
     $text = [string]$Entry.visible_text
-    if ($text -and (-not $sens -or $IncludeSensitiveText)) {
+    if ($text) {
         if ($text.Length -gt $MaxTextLength) { $text = $text.Substring(0, $MaxTextLength).TrimEnd() + '...' }
         $line += " | `"$text`""
     }
@@ -1342,7 +1353,7 @@ function Select-KeyFrame {
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Entries,
         [int]$MaxKeyFrames = 8,
         [string]$ExcludePattern = '(?i)one moment please|loading|please wait|splash|\bOBS\b',
-        [string]$ErrorPattern = "(?i)(?<!last )\berror|fail|cannot|can't|unable|denied|invalid|not found|missing|warning|exception|problem"
+        [string]$ErrorPattern = "(?i)(?<!last )\berror|fail|cannot|can't|unable|denied|invalid|not found|missing|warning|exception"
     )
     $cand = @($Entries | Where-Object {
             $_.key_frame -and -not $_.doNotAttach -and $_.attachFile -and $_.status -ne 'failed' -and
@@ -1432,9 +1443,11 @@ function Merge-CallTimeline {
     $describe = {
         param($e, $file)
         $p = & $pos $e.seconds
+        $hide = ([bool]$e.sensitive.flag -and -not $IncludeSensitiveText)  # same rule as the timeline line
         [pscustomobject][ordered]@{
             id = $e.id; callTime = (Format-TimelineTime -Seconds $p.CallSeconds); callSeconds = $p.CallSeconds; phase = $p.Phase
-            clockTime = $e.time; screen = $e.screen; app = $e.app; window_title = $e.window_title; what_changed = $e.what_changed
+            clockTime = $e.time; screen = $e.screen; app = $e.app
+            window_title = $(if ($hide) { '' } else { $e.window_title }); what_changed = $(if ($hide) { 'sensitive content, details withheld' } else { $e.what_changed })
             file = (Join-Path $folder $file)
         }
     }
@@ -1445,7 +1458,7 @@ function Merge-CallTimeline {
         } | Sort-Object @{ Expression = { $_.priority -eq 'error' }; Descending = $true }, callSeconds)
     $review = @($entries | Where-Object reviewBeforeAttach | ForEach-Object {
             $d = & $describe $_ $_.redactedFile
-            $d | Add-Member -NotePropertyName reason -NotePropertyValue $_.sensitive.reason
+            $d | Add-Member -NotePropertyName reason -NotePropertyValue $(if ($IncludeSensitiveText) { $_.sensitive.reason } else { 'sensitive' })
             $d
         })
 
@@ -1479,11 +1492,11 @@ function Merge-CallTimeline {
         $start = if ($null -ne $CallStart) { ' Audio 0:00 = {0:yyyy-MM-dd HH:mm:ss.f zzz}.' -f $CallStart.Value } else { '' }
         $hdr += "# Times are call time (audio position).$start Screen offset: $('{0:+0.0;-0.0;0.0}' -f $OffsetSeconds) s."
     } else {
-        $origin = if ($manifest) { ' Recording start = {0}.' -f ([DateTimeOffset]::Parse($manifest.timeWindow.start).ToString('yyyy-MM-dd HH:mm:ss zzz')) } else { '' }
+        $origin = if ($manifest) { ' Recording start = {0}.' -f ((ConvertTo-DateTimeOffsetValue -Value $manifest.timeWindow.start).ToString('yyyy-MM-dd HH:mm:ss zzz')) } else { '' }
         $hdr += "# Video-only timeline: times count from the start of the screen recording.$origin"
     }
     $sens = @($entries | Where-Object { $_.sensitive.flag }).Count
-    $hdr += "# Screen: $($entries.Count) frames captioned locally by $($log.model); $($keys.Count) key frames (key-frames.json); $sens flagged sensitive (text withheld, not attachable)."
+    $hdr += "# Screen: $($entries.Count) frames captioned locally by $($log.model); $($keys.Count) key frames (key-frames.json); $sens flagged sensitive (details withheld, not attachable)."
     $hdr += '# Frame files: <job folder>\frames\<id>.png. [KEY id] marks frames suitable for the ticket.'
     $hdr += ''
     $body = @($items | Sort-Object T, Order | ForEach-Object { "[$(Format-TimelineTime -Seconds $_.T)] $($_.Text)" })
@@ -1667,6 +1680,12 @@ function Invoke-CallScreenAnalysis {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $video = Confirm-LocalFile -Path $VideoPath
     if ($TranscriptPath -and -not (Test-Path -LiteralPath $TranscriptPath)) { throw "Transcript not found: $TranscriptPath" }
+    # Check the transcript and call details before minutes of extraction and captioning.
+    if ($TranscriptPath) { ConvertFrom-TranscriptFile -Path $TranscriptPath | Out-Null }
+    $callWindow = $null
+    if ($null -ne $AnsweredAt -or $null -ne $TicketCreatedAt) {
+        $callWindow = Get-RecordingTimeWindow -TicketCreatedAt $TicketCreatedAt -AnsweredAt $AnsweredAt -AudioDuration $AudioDuration -AudioPath $AudioPath
+    }
     if (-not $JobName) { $JobName = $video.BaseName }
     $folder = Join-Path $TranscriberPath ('To Transcribe\Screen\' + (Get-SafeJobName -Name $JobName))
 
@@ -1692,12 +1711,10 @@ function Invoke-CallScreenAnalysis {
     }
 
     $manifest = Get-Content -LiteralPath $frames.ManifestPath -Raw | ConvertFrom-Json
-    $screenWindow = [pscustomobject]@{ Start = [DateTimeOffset]::Parse($manifest.timeWindow.start); Duration = [double]$manifest.video.duration }
-    $callWindow = $null
+    $screenWindow = [pscustomobject]@{ Start = (ConvertTo-DateTimeOffsetValue -Value $manifest.timeWindow.start); Duration = [double]$manifest.video.duration }
     $mode = 'video-only'
     $offset = 0.0
-    if ($null -ne $AnsweredAt -or $null -ne $TicketCreatedAt) {
-        $callWindow = Get-RecordingTimeWindow -TicketCreatedAt $TicketCreatedAt -AnsweredAt $AnsweredAt -AudioDuration $AudioDuration -AudioPath $AudioPath
+    if ($callWindow) {
         $offset = (Get-CallScreenOffset -ScreenWindow $screenWindow -CallWindow $callWindow).OffsetSeconds
         $mode = "call window ($($callWindow.Method))"
     }
@@ -1908,7 +1925,8 @@ function Copy-TicketScreenshot {
     .PARAMETER Id
         Frame ids to copy, in the order they should appear.
     .PARAMETER Destination
-        Folder; default <job folder>\ticket (emptied first).
+        Folder; default <job folder>\ticket. Screenshots from an earlier copy (NN_*.png) are removed first; other
+        files are left alone.
     .PARAMETER IncludeReviewed
         Allow ids from reviewBeforeAttach (their pixelated copy).
     .EXAMPLE
@@ -1925,7 +1943,11 @@ function Copy-TicketScreenshot {
     )
     $kf = Get-Content -LiteralPath $KeyFramesPath -Raw | ConvertFrom-Json
     if (-not $Destination) { $Destination = Join-Path (Split-Path (Resolve-Path -LiteralPath $KeyFramesPath).Path -Parent) 'ticket' }
-    if (Test-Path -LiteralPath $Destination) { Get-ChildItem -LiteralPath $Destination -File | Remove-Item -Force } else { New-Item -ItemType Directory -Path $Destination -Force | Out-Null }
+    if (Test-Path -LiteralPath $Destination) {
+        Get-ChildItem -LiteralPath $Destination -File -Filter '*.png' | Where-Object Name -match '^\d{2}_' | Remove-Item -Force  # only screenshots from an earlier copy
+    } else {
+        New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    }
     $n = 0
     foreach ($i in $Id) {
         $f = @($kf.keyFrames | Where-Object id -eq $i)[0]

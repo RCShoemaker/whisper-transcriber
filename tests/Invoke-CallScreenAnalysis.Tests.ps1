@@ -368,7 +368,8 @@ Describe 'Merge-CallTimeline' {
     It 'withholds the text of sensitive frames and labels frames after the call' {
         $d = $script:lines | Where-Object { $_ -like '`[03:00`]*' }
         Assert-True ($d -notlike '*hunter2*') 'password text withheld'
-        Assert-True ($d -like '*`[SENSITIVE: password field; do not attach`]*') 'sensitive label'
+        Assert-True ($d -notlike '*Sign in*' -and $d -notlike '*password field*') 'title and reason withheld'
+        Assert-True ($d -like '*Browser (sensitive content, details withheld) `[SENSITIVE; do not attach`]*') 'sensitive label'
         Assert-True ($d -like '*(after call)') 'after-call label'
     }
     It 'lists only attachable key frames in key-frames.json' {
@@ -478,5 +479,65 @@ Describe 'Copy-TicketScreenshot' {
         $threw = $false
         try { Copy-TicketScreenshot -KeyFramesPath $script:kfPath -Id s1_00099 -IncludeReviewed } catch { $threw = $true }
         Assert-True $threw 'unknown frame refused'
+    }
+}
+
+Describe 'Review fixes' {
+    BeforeAll { . (Join-Path $PSScriptRoot '..\tools\Invoke-CallScreenAnalysis.ps1') }
+
+    It 'keeps fractional seconds of a time that ConvertFrom-Json turned into a DateTime' {
+        $j = '{"t":"2026-12-11T13:12:11.5-07:00"}' | ConvertFrom-Json
+        $v = ConvertTo-DateTimeOffsetValue -Value $j.t
+        Assert-Equal ([DateTimeOffset]'2026-12-11T13:12:11.5-07:00').UtcTicks $v.UtcTicks 'same instant, sub-second kept'
+    }
+
+    It 'explains what is missing for a call window from -AnsweredAt alone' {
+        $msg = ''
+        try { Get-RecordingTimeWindow -AnsweredAt '2026-12-11 17:52:52' } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -like '*needs its length*') "message: $msg"
+    }
+
+    It 'rejects an untimed transcript before any frame work starts' {
+        $dir = Join-Path $TestDrive 'early'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $video = Join-Path $dir 'not-a-video.avi'
+        Set-Content -LiteralPath $video -Value 'x'
+        $txt = Join-Path $dir 'untimed.txt'
+        Set-Content -LiteralPath $txt -Value "Ryan: IT, this is Ryan.`nContact: Hi."
+        $msg = ''
+        try { Invoke-CallScreenAnalysis -VideoPath $video -TranscriptPath $txt -OllamaUrl 'http://localhost:1' -TranscriberPath $dir } catch { $msg = $_.Exception.Message }
+        Assert-True ($msg -like 'No timestamps found*') "message: $msg"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $dir 'To Transcribe'))) 'no job folder created'
+    }
+
+    It 'leaves other files in a given screenshot folder alone' {
+        $job = Join-Path $TestDrive 'shots'
+        New-Item -ItemType Directory -Path (Join-Path $job 'frames'), (Join-Path $job 'out') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $job 'frames\s1_00001.png') -Value 'png'
+        Set-Content -LiteralPath (Join-Path $job 'out\keep-me.txt') -Value 'mine'
+        Set-Content -LiteralPath (Join-Path $job 'out\07_old.png') -Value 'old'
+        $kf = Join-Path $job 'key-frames.json'
+        @{ keyFrames = @(@{ id = 's1_00001'; callTime = '00:10'; app = 'App'; window_title = 'Win'; file = (Join-Path $job 'frames\s1_00001.png') }); reviewBeforeAttach = @() } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $kf
+        Copy-TicketScreenshot -KeyFramesPath $kf -Id s1_00001 -Destination (Join-Path $job 'out') | Out-Null
+        Assert-True (Test-Path -LiteralPath (Join-Path $job 'out\keep-me.txt')) 'unrelated file kept'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $job 'out\07_old.png'))) 'old screenshot removed'
+    }
+}
+
+Describe 'Key-frame list of a redacted sensitive frame' {
+    BeforeAll { . (Join-Path $PSScriptRoot '..\tools\Invoke-CallScreenAnalysis.ps1') }
+
+    It 'withholds its title and description in key-frames.json' {
+        $dir = Join-Path $TestDrive 'kfsens'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        $e = [ordered]@{ id = 'r'; file = 'frames\r.png'; screen = 1; seconds = 10; time = '2026-12-11T10:55:00-07:00'; status = 'ok'; app = 'Outlook'
+            window_title = 'Re: Client Name subject'; visible_text = 'body'; what_changed = 'Email from Pat Lee'
+            sensitive = [ordered]@{ flag = $true; reason = 'Pat Lee address'; boxes = @() }; key_frame = $true; doNotAttach = $false
+            attachFile = 'redacted\r.png'; redactedFile = 'redacted\r.png'; reviewBeforeAttach = $false }
+        [ordered]@{ model = 'm'; manifest = ''; entries = @($e) } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dir 'screen-log.json')
+        $m = Merge-CallTimeline -ScreenLogPath (Join-Path $dir 'screen-log.json')
+        $raw = Get-Content -LiteralPath $m.KeyFramesPath -Raw
+        Assert-Equal 1 @($m.KeyFrames).Count 'redacted frame is a key frame'
+        Assert-True ($raw -notlike '*Pat Lee*' -and $raw -notlike '*Client Name*') 'no personal data in key-frames.json'
     }
 }

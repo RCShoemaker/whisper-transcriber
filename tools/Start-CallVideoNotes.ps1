@@ -154,7 +154,7 @@ $out.timelinePath = $r.TimelinePath
 $out.keyFramesPath = $r.KeyFramesPath
 $out.alignment = [ordered]@{ mode = $r.Alignment.Mode; offsetSeconds = $r.Alignment.OffsetSeconds }
 $out.keyFrames = @($r.KeyFrames | Select-Object id, priority, callTime, phase, screen, app, window_title, what_changed, file)
-$out.reviewFrames = @($r.ReviewFrames | Select-Object id, callTime, reason, file)
+$out.reviewFrames = @($r.ReviewFrames | Select-Object id, callTime, screen, file)  # no titles or reasons: they can carry the sensitive data
 $out.stats = $r.Stats
 $out.runSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 1)
 $out | ConvertTo-Json -Depth 5
