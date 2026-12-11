@@ -108,6 +108,7 @@ class DropTarget:
     def __init__(self, root, callback):
         self.root, self.callback = root, callback
         self._orig = {}
+        self._pending = []  # file lists received by the window procedure, handed to Tk by _poll
         self._proc = WNDPROC(self._wndproc)  # keep a reference or it gets garbage collected
         self._enum = ENUMPROC(self._enum_child)
         root.update_idletasks()
@@ -116,6 +117,13 @@ class DropTarget:
             if hwnd:
                 self._hook(hwnd)
         _user32.EnumChildWindows(inner, self._enum, 0)
+        self._poll()
+
+    def _poll(self):
+        # Runs as an ordinary Tk timer, so it is safe to call into Tk from here.
+        self.root.after(100, self._poll)  # reschedule first so an error in the callback can't stop polling
+        while self._pending:
+            self.callback(self._pending.pop(0))
 
     def _hook(self, hwnd):
         if hwnd in self._orig:
@@ -137,7 +145,11 @@ class DropTarget:
                 _shell32.DragQueryFileW(wparam, i, buf, n + 1)
                 files.append(buf.value)
             _shell32.DragFinish(wparam)
-            self.root.after(10, self.callback, files)
+            # Never call into Tk/Tcl from here: this runs nested inside Tk's own event processing
+            # (the shell can deliver WM_DROPFILES as a sent message), and a nested tkinter call
+            # clears _tkinter's saved thread state, so the next Tk->Python callback aborts the
+            # process ("PyEval_RestoreThread ... thread state is NULL"). Just queue the files.
+            self._pending.append(files)
             return 0
         return _user32.CallWindowProcW(self._orig.get(hwnd), hwnd, msg, wparam, lparam)
 
