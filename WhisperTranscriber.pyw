@@ -40,6 +40,9 @@ MODELS_DIR = os.path.join(APP_DIR, "models")
 SETTINGS_FILE = os.path.join(APP_DIR, "WhisperTranscriber.settings.json")
 NATIVE_EXTS = {".wav", ".mp3", ".flac", ".ogg"}  # what whisper-cli can read itself
 AUDIO_EXTS = NATIVE_EXTS | {".m4a", ".aac", ".mp4", ".wma", ".opus", ".webm", ".mkv"}  # the rest go through ffmpeg
+# Stereo call labels. In 3CX recordings the left channel (speaker 0) is whoever placed the call.
+SPK_DEFAULTS = {"spk0": "Caller", "spk1": "Call Recipient"}
+OLD_SPK0_DEFAULT = "Ryan (Me)"  # pre-1.2 default, migrated to the role labels on load
 
 
 def default_latest_dir():
@@ -714,15 +717,19 @@ INFO = {
         ("Trade-off", "If both people really talk at once, the quieter one can be muted for that moment."),
         ("Default", "On."),
         ("Tip", "Untick it if short interjections from the quieter speaker are missing. The Log tab reports how much was muted.")]),
-    "spk0": ("Speaker 0 name", [
-        ("What it does", "The name written in front of each line from the first (left) channel, instead of '(speaker 0)'."),
-        ("Default", "Ryan (Me)."),
-        ("Tip", "If your lines come out attributed to the wrong person, the channels are the other way round in your phone system - "
-                "swap the two names. Blank keeps the generic label.")]),
-    "spk1": ("Speaker 1 name", [
-        ("What it does", "The name written in front of each line from the second (right) channel, instead of '(speaker 1)'."),
-        ("Default", "Them."),
-        ("Tip", "Type the caller's name per call if you like (e.g. Sam Rivera).")]),
+    "spk0": ("Caller (speaker 0)", [
+        ("What it does", "The name written in front of each line from the first (left) channel, instead of '(speaker 0)'. "
+                         "In 3CX recordings that channel is whoever placed the call - you on outbound calls, the other "
+                         "person on inbound ones."),
+        ("Default", "Caller."),
+        ("Tip", "Leave the role labels and they are right on every call, whichever way it went. Or type real names per call "
+                "(e.g. Sam Rivera) - just put the person who dialled here. Blank keeps the generic label.")]),
+    "spk1": ("Call recipient (speaker 1)", [
+        ("What it does", "The name written in front of each line from the second (right) channel, instead of '(speaker 1)'. "
+                         "In 3CX recordings that channel is whoever answered the call."),
+        ("Default", "Call Recipient."),
+        ("Tip", "If a transcript comes out with the names swapped, your phone system records the channels the other way "
+                "round - swap the two names.")]),
     "ts": ("Timestamps inside the .txt file", [
         ("What it does", "Chooses whether each line of the .txt starts with a time: none, start only [00:01:23], start and end, "
                          "or milliseconds."),
@@ -1054,13 +1061,13 @@ class App:
         ttk.Checkbutton(f2, text="Mute echo / crosstalk between channels",
                         variable=self.var("gate", "b", True)).grid(row=7, column=0, columnspan=2, sticky="w", padx=(18, 0))
         self.spk_entries = []
-        for row, (key, label, default) in enumerate([("spk0", "Speaker 0 name", "Ryan (Me)"),
-                                                      ("spk1", "Speaker 1 name", "Them")], start=8):
+        for row, (key, label, default) in enumerate([("spk0", "Caller (speaker 0)", SPK_DEFAULTS["spk0"]),
+                                                      ("spk1", "Call recipient (speaker 1)", SPK_DEFAULTS["spk1"])], start=8):
             ttk.Label(f2, text=label).grid(row=row, column=0, sticky="w", padx=(18, 0))
             e = ttk.Entry(f2, textvariable=self.var(key, "s", default))
             e.grid(row=row, column=1, sticky="ew", pady=1)
             self.spk_entries.append(e)
-        ttk.Label(f2, text="(speaker 0 = first/left channel; blank keeps '(speaker 0)')", style="Muted.TLabel"
+        ttk.Label(f2, text="(left channel = who placed the call; blank keeps '(speaker 0)')", style="Muted.TLabel"
                   ).grid(row=10, column=0, columnspan=2, sticky="w", padx=(18, 0))
         for key in ("diarize", "split"):
             self.v[key].trace_add("write", lambda *_: self._toggle_speakers())
@@ -1317,6 +1324,11 @@ class App:
                     self.v[k].set(val)
                 except Exception:
                     pass
+        # Older versions defaulted to fixed names ("Ryan (Me)" / "Them"), which come out swapped on inbound
+        # calls. Move settings still on that old default to the caller/recipient role labels, once.
+        if data.get("spk0") == OLD_SPK0_DEFAULT:
+            for k, val in SPK_DEFAULTS.items():
+                self.v[k].set(val)
         # a restored model/VAD model might have been deleted since
         if self.v["model"].get() not in self.whisper_models:
             self.v["model"].set("")

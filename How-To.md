@@ -153,9 +153,13 @@ exploits that.
   into the other party's channel (speakerphone echo), which makes Whisper transcribe ghost lines such as
   "Good morning, Brian." on the wrong side. The gate silences a channel in the moments when the other channel
   is clearly much louder. The log says how much was muted. Untick it if real overlapping speech is being lost.
-* **Speaker 0 name / Speaker 1 name**: shown instead of `(speaker 0)` / `(speaker 1)`. Speaker 0 is the first
-  (left) channel - default `Ryan (Me)`; speaker 1 defaults to `Them`. Edit the two boxes to match who is on
-  which channel in your recordings. Blank keeps the generic label.
+* **Caller (speaker 0) / Call recipient (speaker 1)**: shown instead of `(speaker 0)` / `(speaker 1)`.
+  In 3CX recordings the first (left) channel is whoever placed the call and the second (right) channel is
+  whoever answered, so the defaults are the role labels `Caller` and `Call Recipient`. Those are correct on
+  every call, inbound or outbound. You can type real names per call instead; just put the person who dialled
+  in the Caller box. If your phone system records the channels the other way round, swap the two. Blank keeps
+  the generic label. (Settings from older versions that still had the old fixed default `Ryan (Me)` switch to
+  the role labels automatically.)
 * **Stereo call: label the two channels (-di)**: the older, quicker single-pass method (whisper's own diarize
   flag, which labels each line by whichever channel is louder). It misattributes lines that span a change of
   speaker, so prefer the per-channel mode. Mono files are transcribed once either way.
