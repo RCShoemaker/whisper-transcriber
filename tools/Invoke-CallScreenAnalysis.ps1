@@ -448,7 +448,10 @@ function Get-ScreenFrames {
         Minimum time between two scene-change frames of one monitor (stops scrolling from flooding the set).
     .PARAMETER MaxFrames
         Caption budget: how many frames are marked selected for captioning (each monitor's first frame always is).
-        The other candidates stay on disk and in the manifest with selected = false.
+        0 = scale with the recording: 2.5 per minute, at least 50 and at most 150. A negative value captions every
+        candidate. Half the budget is spread evenly over the recording (the best-ranked frame of each time slice),
+        so a long run of small changes such as dialogs still gets captions; the rest goes by rank. The other
+        candidates stay on disk and in the manifest with selected = false.
     .PARAMETER TransitionSeconds
         A frame replaced by a newer one within this many seconds counts as mid-transition and ranks lower.
     .PARAMETER SampleFps
@@ -481,7 +484,7 @@ function Get-ScreenFrames {
         [double]$SceneThreshold = 0.03,
         [double]$FallbackSeconds = 15,
         [double]$MinGapSeconds = 1,
-        [int]$MaxFrames = 50,
+        [int]$MaxFrames = 0,
         [double]$TransitionSeconds = 1.5,
         [double]$SampleFps = 2,
         [int]$DuplicateHi = 768,
@@ -577,15 +580,29 @@ function Get-ScreenFrames {
             $list[$i] | Add-Member -NotePropertyName selected -NotePropertyValue $true
         }
     }
+    if ($MaxFrames -eq 0) {
+        $MaxFrames = [int][math]::Min(150, [math]::Max(50, [math]::Ceiling($info.Duration / 60 * 2.5)))
+        Write-Verbose "Caption budget $MaxFrames for $([math]::Round($info.Duration / 60, 1)) min"
+    }
     if ($MaxFrames -gt 0 -and $frames.Count -gt $MaxFrames) {
         $keep = @($frames | Where-Object reason -eq 'first')
         $rank = { if ($_.dwell -lt $TransitionSeconds) { $_.sceneScore * 0.3 } else { $_.sceneScore } }
-        $rest = @($frames | Where-Object reason -ne 'first' | Sort-Object -Property @{ Expression = $rank; Descending = $true }, seconds)
-        $keep += $rest | Select-Object -First ([math]::Max(0, $MaxFrames - $keep.Count))
         $keepIds = @{}
         foreach ($k in $keep) { $keepIds[$k.id] = $true }
+        $rest = @($frames | Where-Object reason -ne 'first' | Sort-Object -Property @{ Expression = $rank; Descending = $true }, seconds)
+        $slices = [int][math]::Floor([math]::Max(0, $MaxFrames - $keep.Count) / 2)
+        if ($slices -gt 0 -and $info.Duration -gt 0) {
+            $len = $info.Duration / $slices
+            foreach ($best in @($rest | Group-Object { [math]::Min($slices - 1, [math]::Floor($_.seconds / $len)) } | ForEach-Object { $_.Group[0] })) {
+                $keepIds[$best.id] = $true
+            }
+        }
+        foreach ($r in $rest) {
+            if ($keepIds.Count -ge $MaxFrames) { break }
+            $keepIds[$r.id] = $true
+        }
         foreach ($f in $frames) { $f.selected = $keepIds.ContainsKey($f.id) }
-        Write-Verbose "Selected $MaxFrames of $($frames.Count) frames for captioning; the rest stay on disk, uncaptioned"
+        Write-Verbose "Selected $($keepIds.Count) of $($frames.Count) frames for captioning ($slices time slices); the rest stay on disk, uncaptioned"
     }
     $sorted = @($frames | Sort-Object seconds, screen)
     $sw.Stop()
@@ -664,13 +681,13 @@ function Get-CaptionPrompt {
     [CmdletBinding()]
     param()
     @'
-You are reading one screenshot from an IT support remote-control session (one monitor of the remote PC). Return a JSON object with these keys:
+You are reading one screenshot from an IT support remote-control session or a recorded training (one monitor). Return a JSON object with these keys:
 app: the application in the foreground, e.g. "Microsoft Outlook", "Adobe Acrobat", "Windows Settings", "File Explorer", "Desktop".
 window_title: the exact title of the active window or dialog, copied from its title bar. Empty string if there is none.
 visible_text: the exact on-screen text that matters for a support ticket: error and warning messages, dialog titles and their messages, the settings shown and whether each is checked or selected, hostnames, IP addresses, file paths, version numbers, status bar messages, and chat messages with the sender name. Copy text exactly as shown, character for character; do not paraphrase. Separate items with " | ". Leave out menus, ribbons, toolbars, the taskbar, desktop icons and the rows of long data tables (give the column names only). At most 120 words.
 what_changed: one short sentence on what is happening: which window, dialog, menu or setting is open, selected or highlighted.
-sensitive: {"flag": true or false, "reason": short reason, "boxes": list of [x1, y1, x2, y2]}. Set flag true when the screen shows any of: a password or MFA / one-time code field with content, personal data (SSN, date of birth, home address, bank or card number), medical information, or the readable body text of a client document or email. boxes: a tight box around each sensitive region, coordinates scaled 0 to 1000 relative to the image width and height. Empty list when flag is false.
-key_frame: true when this screenshot would be useful evidence in the ticket: an error, a dialog, a changed setting, or a result. False for desktops, loading screens and routine navigation.
+sensitive: {"flag": true or false, "reason": short reason, "boxes": list of [x1, y1, x2, y2]}. Set flag true when the screen shows any of: a password or MFA / one-time code field with content, personal data (SSN, date of birth, home address, bank or card number), medical information, the readable body text of a client document or email, an email client's message list or message headers (From, To, Cc names and addresses), a calendar with appointment titles, a chat or messaging conversation, any email address, or a list of people's names with their email addresses or IDs. boxes: a tight box around each sensitive region, coordinates scaled 0 to 1000 relative to the image width and height. Empty list when flag is false.
+key_frame: true when this screenshot would be useful evidence in the ticket: an error, a dialog, a changed setting, or a result. False for desktops, loading screens and spinners, video-call or meeting windows (participant tiles, share dialogs), reminder or notification popups, and routine navigation.
 '@
 }
 
@@ -998,6 +1015,30 @@ function Invoke-CaptionBatch {
     }
 }
 
+function Get-SensitiveRuleReason {
+    <#
+    .SYNOPSIS
+        Returns why a caption must be treated as sensitive even when the model did not flag it, or ''.
+    .DESCRIPTION
+        A backstop for the small vision model, which misses some sensitive screens: any email address in the
+        caption, or a mail, calendar or chat screen. The caption itself is the only input, so this works on frames
+        the model described but did not flag.
+    .PARAMETER Caption
+        Parsed caption (app, window_title, visible_text, what_changed).
+    .EXAMPLE
+        Get-SensitiveRuleReason -Caption $c
+    #>
+    [CmdletBinding()]
+    param($Caption)
+    if (-not $Caption) { return '' }
+    $all = "$($Caption.app) | $($Caption.window_title) | $($Caption.visible_text) | $($Caption.what_changed)"
+    if ($all -match '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]{2,}') { return 'rule: email address visible' }
+    $where = "$($Caption.app) | $($Caption.window_title) | $($Caption.what_changed)"
+    if ("$($Caption.app) | $($Caption.window_title)" -match '(?i)\boutlook\b|gmail|thunderbird|\bmail\b') { return 'rule: mail or calendar app' }
+    if ($where -match '(?i)\b(inbox|calendar|message list|chat|conversation|upcoming events|appointments?)\b') { return 'rule: inbox, calendar or chat screen' }
+    ''
+}
+
 function Invoke-FrameCaption {
     <#
     .SYNOPSIS
@@ -1106,6 +1147,10 @@ function Invoke-FrameCaption {
         $resp = if ($r) { $r.Response } else { $null }
         $status = if ($p.Status -eq 'invalid') { 'failed' } else { $p.Status }
         $c = $p.Caption
+        if ($c -and -not $c.sensitive.flag) {
+            $ruleWhy = Get-SensitiveRuleReason -Caption $c
+            if ($ruleWhy) { $c.sensitive = [ordered]@{ flag = $true; reason = $ruleWhy; boxes = @() } }
+        }
         $sensitive = [bool]($c -and $c.sensitive.flag)
         $attach = $f.file
         $doNotAttach = $false
@@ -1330,8 +1375,8 @@ function Select-KeyFrame {
         Picks a short list of attachable key frames from screen-log entries.
     .DESCRIPTION
         A key frame needs the model's key_frame flag and an attachable file (never a sensitive frame that was not
-        explicitly redacted). Loading screens and the recorder's own window (-ExcludePattern, matched against app and
-        window title) are dropped. Frames are then grouped by screen and window (title, or app when there is none):
+        explicitly redacted). Loading screens, meeting and video-call views, reminders and the recorder's own window
+        (-ExcludePattern, matched against app, window title and what changed) are dropped. Frames are then grouped by screen and window (title, or app when there is none):
         each window is represented once, by its first error frame if it showed an error, otherwise by its last frame
         (the settled state). Error windows come first, then the windows seen most often, up to -MaxKeyFrames.
     .PARAMETER Entries
@@ -1352,12 +1397,12 @@ function Select-KeyFrame {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Entries,
         [int]$MaxKeyFrames = 8,
-        [string]$ExcludePattern = '(?i)one moment please|loading|please wait|splash|\bOBS\b',
+        [string]$ExcludePattern = '(?i)one moment please|loading|please wait|spinner|splash|\bOBS\b|video (call|conference)|participants?\b|share content|recording title|title (slide|screen)|reminder|snooze|new tab\b',
         [string]$ErrorPattern = "(?i)(?<!last )\berror|fail|cannot|can't|unable|denied|invalid|not found|missing|warning|exception"
     )
     $cand = @($Entries | Where-Object {
             $_.key_frame -and -not $_.doNotAttach -and $_.attachFile -and $_.status -ne 'failed' -and
-            -not ("$($_.app) | $($_.window_title)" -match $ExcludePattern)
+            -not ("$($_.app) | $($_.window_title) | $($_.what_changed)" -match $ExcludePattern)
         } | Sort-Object seconds, screen)
     $groups = @($cand | Group-Object { $w = if ($_.window_title) { $_.window_title } else { $_.app }; "$($_.screen)|$($w.Trim().ToLowerInvariant())" })
     $picks = foreach ($g in $groups) {
@@ -1624,7 +1669,7 @@ function Invoke-CallScreenAnalysis {
     .PARAMETER OllamaUrl
         Local Ollama URL.
     .PARAMETER MaxFrames
-        Frame budget (about 3.2 s each with the 8B model).
+        Frame budget (about 3.2 s each with the 8B model). 0 = scale with the recording length; see Get-ScreenFrames.
     .PARAMETER SceneThreshold
         See Get-ScreenFrames.
     .PARAMETER FallbackSeconds
@@ -1666,7 +1711,7 @@ function Invoke-CallScreenAnalysis {
         [string]$DefaultSpeaker = '',
         [string]$Model = 'qwen3-vl:8b-instruct',
         [string]$OllamaUrl = 'http://localhost:11434',
-        [int]$MaxFrames = 50,
+        [int]$MaxFrames = 0,
         [double]$SceneThreshold = 0.03,
         [double]$FallbackSeconds = 15,
         [int]$ScreenCount = 0,
